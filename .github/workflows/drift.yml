@@ -135,7 +135,8 @@ jobs:
             --delivery-attribute-mapping x-drift-pipeline static "$ARM_CLIENT_ID" false \
             --only-show-errors --output none 2>"$errors"; then
             if grep -qiE 'AuthorizationFailed|Forbidden|does not have authorization|permission denied' "$errors"; then
-              echo '::warning::The dev identity is not authorized to configure the Event Grid subscription.'
+              echo '::error::The dev identity needs Microsoft.EventGrid/eventSubscriptions/write on the dev resource group to configure drift events.'
+              exit 1
             else
               echo '::error::Azure could not configure the Event Grid webhook; verify the endpoint validation and Event Grid availability.'
               exit 1

@@ -2,6 +2,10 @@ name: Terraform checks
 
 on:
   pull_request:
+    paths:
+      - 'infrastructure/**'
+      - '.github/workflows/checks.yml'
+      - '.github/policy/**'
   workflow_call:
 
 permissions:

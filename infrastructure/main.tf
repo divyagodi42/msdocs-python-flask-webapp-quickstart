@@ -36,7 +36,7 @@ resource "azurerm_linux_web_app" "app" {
 
   site_config {
     always_on                         = true
-    app_command_line                  = "gunicorn --bind 0.0.0.0:8080 app:app"
+    app_command_line                  = "gunicorn --bind 0.0.0.0:8000 app:app"
     ftps_state                        = "Disabled"
     health_check_path                 = "/"
     health_check_eviction_time_in_min = 5
