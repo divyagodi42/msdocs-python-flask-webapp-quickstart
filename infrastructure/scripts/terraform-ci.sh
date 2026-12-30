@@ -8,12 +8,62 @@ umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
+state_container=msdocs-python-flask-webapp-quickstart-dev-tfstate
+state_key=msdocs-pytho-dev.tfstate
+
+probe_state_blob() (
+  local assertion storage_token blob_url request_date
+  [[ ${ARM_TENANT_ID:-} =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || fail 'A valid Azure tenant ID is required.'
+  [[ ${TF_STATE_STORAGE_ACCOUNT:-} =~ ^[a-z0-9]{3,24}$ ]] || fail 'A valid Terraform state storage account is required.'
+  assertion=$(printf 'Authorization: Bearer %s\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?OIDC request token is required}" |
+    curl --fail --silent --show-error --max-time 30 --header @- \
+      "${ACTIONS_ID_TOKEN_REQUEST_URL:?OIDC request URL is required}&audience=api%3A%2F%2FAzureADTokenExchange" |
+    jq -er '.value | strings | select(length > 0)') || fail 'Cannot obtain the preview OIDC assertion.'
+  storage_token=$(printf '%s' "$assertion" |
+    curl --fail --silent --show-error --max-time 30 \
+      --data-urlencode 'client_assertion@-' \
+      --data-urlencode "client_id=${ARM_CLIENT_ID:?Azure client ID is required}" \
+      --data-urlencode 'client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer' \
+      --data-urlencode 'grant_type=client_credentials' \
+      --data-urlencode 'scope=https://storage.azure.com/.default' \
+      "https://login.microsoftonline.com/${ARM_TENANT_ID}/oauth2/v2.0/token" |
+    jq -er '.access_token | strings | select(length > 0)') || fail 'Cannot obtain an Azure Storage access token for the preview.'
+  blob_url="https://${TF_STATE_STORAGE_ACCOUNT}.blob.core.windows.net/${state_container}/${state_key}"
+  request_date=$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')
+  printf 'Authorization: Bearer %s\n' "$storage_token" |
+    curl --silent --show-error --head --max-time 30 --header @- \
+      --header 'x-ms-version: 2023-11-03' --header "x-ms-date: $request_date" \
+      --output /dev/null --write-out '%{http_code}:%header{x-ms-error-code}' "$blob_url"
+)
+
 init_backend() {
+  : "${TF_STATE_RESOURCE_GROUP:?State resource group is required}"
+  # Only the deployment preview can use local state; apply and other operations
+  # that need the remote backend must retain it.
+  if [[ ${GITHUB_WORKFLOW:-} == 'Deploy infrastructure' && ${GITHUB_JOB:-} == plan-dev ]]; then
+    local result state_dir override
+    result=$(probe_state_blob) || fail 'Cannot check whether the dev state blob exists.'
+    case "$result" in
+      200:) ;;
+      404:BlobNotFound)
+        echo 'No remote dev state yet; planning with temporary local state.'
+        state_dir=$(mktemp -d "${RUNNER_TEMP:?Runner temporary directory is required}/dev-plan-state.XXXXXX")
+        override=zz_ci_backend_override.tf.json
+        # The following plan command needs this override until the runner is
+        # discarded. Refuse to replace any existing configuration file.
+        (set -o noclobber; jq -n --arg path "$state_dir/terraform.tfstate" \
+          '{terraform:{backend:{local:{path:$path}}}}' > "$override") || fail 'Cannot create the temporary backend override.'
+        terraform init -input=false -reconfigure
+        return
+        ;;
+      *) fail "Azure state probe failed ($result); refusing to plan from empty state." ;;
+    esac
+  fi
   terraform init -input=false -reconfigure \
     -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP:?State resource group is required}" \
     -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT:?State storage account is required}" \
-    -backend-config=container_name=msdocs-python-flask-webapp-quickstart-dev-tfstate \
-    -backend-config=key=msdocs-pytho-dev.tfstate \
+    -backend-config="container_name=$state_container" \
+    -backend-config="key=$state_key" \
     -backend-config=use_azuread_auth=true -backend-config=use_oidc=true
 }
 
