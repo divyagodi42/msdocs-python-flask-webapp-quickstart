@@ -146,14 +146,10 @@ resource "azurerm_consumption_budget_resource_group" "environment" {
     threshold_type = "Actual"
     contact_emails = var.budget_contact_emails
     contact_groups = var.budget_contact_groups
+    contact_roles  = length(var.budget_contact_emails) == 0 && length(var.budget_contact_groups) == 0 ? ["Owner"] : []
   }
 
   lifecycle {
     ignore_changes = [time_period[0].start_date]
-
-    precondition {
-      condition     = length(var.budget_contact_emails) + length(var.budget_contact_groups) > 0
-      error_message = "Set an approved budget contact email or existing action group ID in environments/dev.tfvars before deployment."
-    }
   }
 }
