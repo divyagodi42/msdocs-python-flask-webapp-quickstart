@@ -1,0 +1,224 @@
+name: Terraform drift
+run-name: ${{ inputs.request || 'Check drift in dev' }}
+
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to check
+        type: choice
+        options: [dev]
+        required: true
+      request:
+        description: Optional run name
+        type: string
+        required: false
+      discard:
+        description: Optional full Azure ID of one unmanaged resource to delete
+        type: string
+        required: false
+      events:
+        description: Enable live Resource Group events
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: infrastructure
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  DEV_RESOURCE_GROUP: rg-msdocs-pytho-dev-insc-001
+
+jobs:
+  operate-dev:
+    name: Perform the explicitly requested dev drift operation
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.environment == 'dev' && (inputs.discard != '' || inputs.events) }}
+    environment: dev
+    concurrency:
+      group: terraform-dev-write
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: bash scripts/terraform-ci.sh freeze
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        if: ${{ inputs.discard != '' }}
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: discard-scope-and-ownership
+        if: ${{ inputs.discard != '' }}
+        env:
+          DISCARD_ID: ${{ inputs.discard }}
+        run: |
+          umask 077
+          target=${DISCARD_ID,,}
+          group="/subscriptions/${ARM_SUBSCRIPTION_ID,,}/resourcegroups/${DEV_RESOURCE_GROUP,,}"
+          backend="/subscriptions/${ARM_SUBSCRIPTION_ID,,}/resourcegroups/${TF_STATE_RESOURCE_GROUP,,}/providers/microsoft.storage/storageaccounts/${TF_STATE_STORAGE_ACCOUNT,,}"
+          if [[ "$target" != "$group"/providers/* || ! "$target" =~ ^(/[a-z0-9_.()-]+)+$ || "$target" == "$backend" || "$target" == "$backend/"* ]]; then
+            echo '::error::Discard requires a full resource ID in the managed dev group; the state account is protected.'
+            exit 1
+          fi
+          if ! bash scripts/terraform-ci.sh init; then
+            echo '::error::Could not initialize Terraform to verify discard ownership.'
+            exit 1
+          fi
+          if ! terraform show -json | jq -e --arg id "$target" '
+            (.values.root_module | type == "object") and
+            ([.values.root_module | recurse(.child_modules[]?) | .resources[]? | select(.mode == "managed")
+              | (.values.id | if type == "string" then ascii_downcase else "" end)
+              | select(. == $id or startswith($id + "/"))] | length == 0)
+          ' >/dev/null; then
+            echo '::error::Discard refused: Terraform manages the resource or a descendant, or ownership could not be verified.'
+            exit 1
+          fi
+      - name: Discard the verified unmanaged resource
+        if: ${{ inputs.discard != '' }}
+        env:
+          DISCARD_ID: ${{ inputs.discard }}
+        run: az resource delete --ids "$DISCARD_ID" --only-show-errors --output none
+      - name: event-webhook-settings
+        if: ${{ inputs.events }}
+        env:
+          DRIFT_EVENTS_URL: ${{ vars.DRIFT_EVENTS_URL }}
+          DRIFT_EVENTS_KEY: ${{ secrets.DRIFT_EVENTS_KEY }}
+        run: |
+          if [[ ! "$DRIFT_EVENTS_URL" =~ ^https://[^[:space:]/]+(/[^[:space:]]*)?$ || -z "$DRIFT_EVENTS_KEY" ]]; then
+            echo '::error::Set an HTTPS drift webhook URL and a nonempty drift webhook key before enabling events.'
+            exit 1
+          fi
+      - name: Enable live dev drift events
+        if: ${{ inputs.events }}
+        env:
+          DRIFT_EVENTS_URL: ${{ vars.DRIFT_EVENTS_URL }}
+          DRIFT_EVENTS_KEY: ${{ secrets.DRIFT_EVENTS_KEY }}
+        run: |
+          umask 077
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+          group="/subscriptions/$ARM_SUBSCRIPTION_ID/resourceGroups/$DEV_RESOURCE_GROUP"
+          if ! az eventgrid event-subscription create \
+            --name drift-msdocs-pytho-dev-insc-001 --source-resource-id "$group" \
+            --endpoint "$DRIFT_EVENTS_URL" --endpoint-type webhook \
+            --included-event-types Microsoft.Resources.ResourceWriteSuccess Microsoft.Resources.ResourceDeleteSuccess Microsoft.Resources.ResourceActionSuccess \
+            --delivery-attribute-mapping x-drift-key static "$DRIFT_EVENTS_KEY" true \
+            --delivery-attribute-mapping x-drift-pipeline static "$ARM_CLIENT_ID" false \
+            --only-show-errors --output none 2>"$errors"; then
+            if grep -qiE 'AuthorizationFailed|Forbidden|does not have authorization|permission denied' "$errors"; then
+              echo '::error::The dev identity needs Microsoft.EventGrid/eventSubscriptions/write on the dev resource group to configure drift events.'
+              exit 1
+            else
+              echo '::error::Azure could not configure the Event Grid webhook; verify the endpoint validation and Event Grid availability.'
+              exit 1
+            fi
+          fi
+
+  drift-dev:
+    name: Report dev drift without changing state
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.environment == 'dev') && (needs.operate-dev.result == 'success' || needs.operate-dev.result == 'skipped') }}
+    needs: operate-dev
+    environment: dev-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Refresh-only Terraform plan
+        run: |
+          umask 077
+          bash scripts/terraform-ci.sh init
+          terraform plan -refresh-only -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+      - name: fingerprint
+        run: bash scripts/terraform-ci.sh plan-report tfplan plan-changes.json
+      - name: Publish sanitized plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-changes-dev
+          path: infrastructure/plan-changes.json
+          if-no-files-found: error
+      - name: Collect the managed group's Azure inventory
+        run: |
+          az resource list --resource-group "$DEV_RESOURCE_GROUP" --only-show-errors --output json |
+            jq '[.[] | {id, name, type, location, resourceGroup, createdBy: .systemData.createdBy, lastModifiedBy: .systemData.lastModifiedBy}]' > inventory.json
+      - name: Render the sanitized drift report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          bash scripts/terraform-ci.sh drift-report tfplan inventory.json drift.json
+          run_id=$(gh run list --workflow deploy.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          printf '[]\n' > pipeline.json
+          if [[ -n "$run_id" ]]; then
+            identity_dir=$(mktemp -d)
+            trap 'rm -rf "$identity_dir"' EXIT
+            if gh run download "$run_id" --name deployment-identity-dev --dir "$identity_dir" &&
+              jq -e 'type == "array" and all(.[]; type == "string" and test("^[0-9a-fA-F-]{36}$"))' "$identity_dir/pipeline.json" >/dev/null; then
+              cp "$identity_dir/pipeline.json" pipeline.json
+            else
+              echo '::warning::Deployment identity metadata is unavailable; drift is reported without attribution.'
+            fi
+          fi
+          jq --slurpfile pipeline pipeline.json '.pipeline = $pipeline[0]' drift.json > drift-rendered.json
+          mv drift-rendered.json drift.json
+          count=$(jq -er '.state.resource_drift | arrays | length' drift.json)
+          if (( count > 0 )); then
+            printf '::warning::%s changes outside Terraform in dev\n' "$count"
+          fi
+      - name: Publish drift report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drift-dev
+          path: infrastructure/drift.json
+          if-no-files-found: error

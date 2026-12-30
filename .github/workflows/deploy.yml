@@ -1,0 +1,378 @@
+name: Deploy infrastructure
+run-name: ${{ inputs.request || 'Deploy dev' }}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'infrastructure/**'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Optional run name
+        type: string
+        required: false
+      confirm_data_loss:
+        description: Enter dev to authorize the data loss identified in the plan
+        type: string
+        required: false
+
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: infrastructure
+
+env:
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  checks:
+    name: Check deployable Terraform
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
+        with:
+          tflint_version: v0.66.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12.12'
+      - name: Install Checkov
+        run: |
+          python -m pip install --only-binary :all: 'checkov==3.2.471'
+      - name: Terraform format
+        run: terraform fmt -check -recursive
+      - name: Initialize TFLint plugins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+      - name: Run TFLint
+        run: tflint --recursive --config "$PWD/.tflint.hcl"
+      - name: Terraform validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+      - name: Checkov
+        id: checkov
+        run: |
+          checkov --directory . --framework terraform --config-file .checkov.yml --output cli --output sarif --output-file-path console,iac.sarif
+      - name: Publish Checkov SARIF
+        if: ${{ !cancelled() && (steps.checkov.outcome == 'success' || steps.checkov.outcome == 'failure') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-findings
+          path: infrastructure/iac.sarif
+          if-no-files-found: error
+
+  plan-dev:
+    name: Preview dev
+    needs: checks
+    environment: dev-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      sha256: ${{ steps.fingerprint.outputs.sha256 }}
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - name: Plan dev with read-only state access
+        run: |
+          umask 077
+          bash scripts/terraform-ci.sh init
+          terraform plan -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+      - name: fingerprint
+        id: fingerprint
+        env:
+          # Static commands shared with the apply guard; the plan is input data, not shell code.
+          SAVED_PLAN_FINGERPRINT: &saved_plan_fingerprint |
+            set -o pipefail
+            empty_sha=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+            if ! digest=$(terraform show -json tfplan | jq -cesS '
+              def valid_change:
+                (.address | type == "string") and (.mode == "managed" or .mode == "data")
+                and (.change.actions | type == "array" and length > 0 and all(.[]; type == "string"));
+              def identity_source:
+                .mode == "data" and (.type | IN("azurerm_client_config", "aws_caller_identity",
+                  "aws_iam_session_context", "google_client_openid_userinfo"));
+              def modules: ., (.child_modules[]? | modules);
+              def literal_regex:
+                explode | map(. as $c | if ([92,46,94,36,124,63,42,43,40,41,91,93,123,125] | index($c)) != null
+                  then [92,$c] else [$c] end) | flatten | implode;
+              def scrub($pattern):
+                if $pattern == "" then .
+                elif type == "string" then gsub($pattern; "<pipeline-identity>")
+                elif type == "array" then map(scrub($pattern))
+                elif type == "object" then
+                  length as $count | with_entries(.key |= scrub($pattern) | .value |= scrub($pattern))
+                  | if length == $count then . else error("Identity normalization produced duplicate keys") end
+                else . end;
+              if length == 1 and (.[0] | type == "object") and
+                (.[0] | if has("resource_changes") then
+                  (.resource_changes | type == "array" and all(.[]; valid_change))
+                else has("format_version") and (has("planned_values") or has("configuration")) end)
+              then .[0] else error("Invalid saved Terraform plan JSON") end
+              | ([.prior_state.values.root_module | modules | .resources[]? | select(identity_source)
+                   | .values | .. | strings | select(length > 0)] | unique
+                   | sort_by([-length, .]) | map(literal_regex) | join("|")) as $pattern
+              | [.resource_changes[]? | select(.mode == "managed" and .change.actions != ["no-op"])
+                   | {address, actions: .change.actions, after: .change.after,
+                      after_unknown: .change.after_unknown, replace_paths: .change.replace_paths}
+                   | .after |= scrub($pattern) | .after_unknown |= scrub($pattern)
+                   | .replace_paths |= scrub($pattern) | .address |= scrub($pattern)]
+              | sort_by([.address, .actions, .after, .after_unknown, .replace_paths])
+            ' | sha256sum); then
+              echo '::error::Cannot fingerprint the saved Terraform plan.' >&2
+              exit 1
+            fi
+            sha=${digest%% *}
+            if [[ ! $sha =~ ^[0-9a-f]{64}$ || $sha == "$empty_sha" ]]; then
+              echo '::error::Cannot fingerprint the saved Terraform plan.' >&2
+              exit 1
+            fi
+            printf '%s\n' "$sha"
+        run: |
+          if ! sha=$(bash -c "${SAVED_PLAN_FINGERPRINT:?Missing fingerprint commands}"); then
+            exit 1
+          fi
+          if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+            printf 'sha256=%s\n' "$sha" >> "$GITHUB_OUTPUT" || exit 1
+          fi
+          printf '%s\n' "$sha"
+      - name: Render sanitized plan
+        env:
+          PLAN_SHA256: ${{ steps.fingerprint.outputs.sha256 }}
+        run: bash scripts/terraform-ci.sh plan-changes tfplan plan-changes.json "$PLAN_SHA256"
+      - name: Publish sanitized plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-changes-dev
+          path: infrastructure/plan-changes.json
+          if-no-files-found: error
+
+  apply-dev:
+    name: Apply the checked dev plan
+    needs: [checks, plan-dev]
+    environment: dev
+    concurrency:
+      group: terraform-dev-write
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: freeze
+        env:
+          FREEZE_ENVIRONMENT: dev
+          DEPLOY_FREEZE: ${{ vars.DEPLOY_FREEZE }}
+        run: |
+          config=${DEPLOY_FREEZE:-}
+          environment=${FREEZE_ENVIRONMENT:-dev}
+          [[ -n $config ]] || exit 0
+          number='(0|[1-9][0-9]{0,11})'
+          targets_re='(\*|[[:alnum:]_-]+(\|[[:alnum:]_-]+)*)'
+          until_re="^until,${number}$"
+          freeze_re="^freeze,${targets_re},${number},${number},([^,]+)$"
+          open_re="^open,${targets_re},${number},([^,]+)$"
+          expires='' blocked='' exception=''
+          if [[ $config == *$'\n'* || $config == *$'\r'* || $config == ';'* || $config == *';' || $config == *';;'* ]] || ! now=$(date -u +%s); then
+            echo '::error::Cannot read the deployment freeze list or current time.'
+            exit 1
+          fi
+          IFS=';' read -r -a records <<< "$config"
+          for record in "${records[@]}"; do
+            if [[ $record =~ $until_re && -z $expires ]]; then
+              expires=${BASH_REMATCH[1]}
+            elif [[ $record =~ $freeze_re ]]; then
+              IFS=',' read -r kind targets start end reason <<< "$record"
+              if (( start >= end )); then
+                echo '::error::The deployment freeze has an invalid time window.'
+                exit 1
+              fi
+              if [[ $targets == '*' || "|$targets|" == *"|$environment|"* ]] && (( start <= now && now < end )); then
+                blocked=$reason
+              fi
+            elif [[ $record =~ $open_re ]]; then
+              IFS=',' read -r kind targets end who <<< "$record"
+              if [[ $targets == '*' || "|$targets|" == *"|$environment|"* ]] && (( now < end )); then
+                exception=$who
+              fi
+            else
+              echo '::error::Unreadable deployment freeze list.'
+              exit 1
+            fi
+          done
+          if [[ -n $expires ]] && (( now > expires )); then
+            echo 'Deployment freeze list is out of date; proceeding.'
+          elif [[ -n $exception ]]; then
+            printf 'Deployment freeze exception for %s granted by %s.\n' "$environment" "$exception"
+          elif [[ -n $blocked ]]; then
+            printf '::error::Deployments to %s are frozen: %s\n' "$environment" "$blocked"
+            exit 1
+          fi
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - name: Replan with the dev identity
+        run: |
+          umask 077
+          bash scripts/terraform-ci.sh init
+          terraform plan -no-color -input=false -lock-timeout=5m -var-file=environments/dev.tfvars -out=tfplan
+      - name: approved-plan
+        env:
+          APPROVED_PLAN_SHA256: ${{ needs.plan-dev.outputs.sha256 }}
+          SAVED_PLAN_FINGERPRINT: *saved_plan_fingerprint
+        run: |
+          approved=${APPROVED_PLAN_SHA256:-}
+          if [[ ! $approved =~ ^[0-9a-f]{64}$ || $approved == e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 ]]; then
+            echo '::error::The approved Terraform plan fingerprint is missing or invalid.'
+            exit 1
+          fi
+          if ! actual=$(bash -c "${SAVED_PLAN_FINGERPRINT:?Missing fingerprint commands}"); then
+            exit 1
+          fi
+          if [[ $actual != "$approved" ]]; then
+            echo '::error::The saved Terraform plan differs from the approved plan.'
+            exit 1
+          fi
+      - name: Install checksum-verified Conftest
+        if: ${{ hashFiles('.github/policy/plan.list') != '' }}
+        run: |
+          version=0.62.0
+          asset="conftest_${version}_Linux_x86_64.tar.gz"
+          base="https://github.com/open-policy-agent/conftest/releases/download/v${version}"
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/conftest.XXXXXX")
+          cd "$tool_dir"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output "$asset" "$base/$asset"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output checksums.txt "$base/conftest_${version}_checksums.txt"
+          awk -v asset="$asset" '$2 == asset || $2 == "*" asset' checksums.txt > checksum
+          if [[ $(wc -l < checksum) -ne 1 ]] || ! sha256sum --check --status --strict checksum; then
+            echo '::error::Conftest archive checksum is missing or does not match.'
+            exit 1
+          fi
+          tar -xzf "$asset" -- conftest
+          printf '%s\n' "$tool_dir" >> "$GITHUB_PATH"
+      - name: policies
+        run: |
+          set -o pipefail
+          repo=${GITHUB_WORKSPACE:-$PWD}
+          if [[ -z ${GITHUB_WORKSPACE:-} && ! -e $repo/.github/policy/plan.list && -e $repo/../.github/policy/plan.list ]]; then
+            repo=$(cd "$repo/.." && pwd -P)
+          fi
+          list="$repo/.github/policy/plan.list"
+          if [[ ! -e $list && ! -L $list ]]; then
+            echo 'No saved-plan policies are configured.'
+            exit 0
+          fi
+          if [[ ! -f $list || ! -r $list ]]; then
+            echo '::error::The saved-plan policy list is not readable.'
+            exit 1
+          fi
+          args=()
+          while IFS= read -r entry || [[ -n $entry ]]; do
+            entry=${entry%$'\r'}
+            [[ $entry =~ ^[[:space:]]*($|\#) ]] && continue
+            path="$repo/$entry"
+            [[ -f $path ]] || path="$(dirname "$list")/$entry"
+            if [[ $entry == /* ]] || ! path=$(realpath -e -- "$path") || [[ $path != "$repo/"* || ! -f $path || ! -r $path ]]; then
+              printf '::error::Cannot read repository policy: %s\n' "$entry"
+              exit 1
+            fi
+            args+=(--policy "$path")
+          done < "$list"
+          if ((${#args[@]} == 0)); then
+            echo '::error::The policy list exists but names no policies.'
+            exit 1
+          fi
+          umask 077
+          if ! plan_dir=$(mktemp -d); then
+            echo '::error::Cannot create a temporary directory for policy evaluation.'
+            exit 1
+          fi
+          trap 'rm -rf -- "$plan_dir"' EXIT
+          if ! terraform show -json tfplan | jq -es 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid saved plan") end' > "$plan_dir/plan.json"; then
+            echo '::error::Cannot read the saved Terraform plan for policy evaluation.'
+            exit 1
+          fi
+          if ! conftest test --all-namespaces "${args[@]}" "$plan_dir/plan.json"; then
+            echo '::error::Saved-plan policy evaluation failed or could not run.'
+            exit 1
+          fi
+      - name: data-loss
+        env:
+          FREEZE_ENVIRONMENT: dev
+          CONFIRM_DATA_LOSS: ${{ inputs.confirm_data_loss }}
+        run: |
+          set -o pipefail
+          environment=${FREEZE_ENVIRONMENT:-dev}
+          if ! deletions=$(terraform show -json tfplan | jq -er -s '
+            if length != 1 or (.[0] | type != "object") then error("Invalid saved plan") else .[0] end
+            | [.resource_changes[]? | select(.mode == "managed" and (.change.actions | index("delete")))
+               | select(.type | IN(
+                   "azurerm_postgresql_flexible_server", "azurerm_postgresql_flexible_server_database",
+                   "azurerm_mysql_flexible_server", "azurerm_mysql_flexible_database", "azurerm_mssql_server",
+                   "azurerm_mssql_database", "azurerm_cosmosdb_account", "azurerm_cosmosdb_mongo_database",
+                   "azurerm_redis_cache", "azurerm_storage_account", "azurerm_storage_container", "azurerm_key_vault",
+                   "azurerm_key_vault_secret", "azurerm_servicebus_namespace", "azurerm_servicebus_queue",
+                   "azurerm_eventhub_namespace", "azurerm_eventhub")) | .address] | unique | join("\n")
+          '); then
+            echo '::error::Cannot inspect the saved Terraform plan for data loss.'
+            exit 1
+          fi
+          if [[ -n $deletions ]]; then
+            printf 'Data stores deleted or replaced by the saved plan:\n%s\n' "$deletions"
+            if [[ ${CONFIRM_DATA_LOSS:-} != "$environment" ]]; then
+              printf '::error::Data loss requires confirmation matching %s.\n' "$environment"
+              exit 1
+            fi
+          fi
+      - name: Apply the saved Terraform plan and print outputs
+        run: terraform apply -no-color -input=false -lock-timeout=5m tfplan
+      - name: Save identity metadata
+        run: jq -n --arg id "$ARM_CLIENT_ID" '[$id]' > pipeline.json
+      - name: Publish identity metadata
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deployment-identity-dev
+          path: infrastructure/pipeline.json
+          if-no-files-found: error

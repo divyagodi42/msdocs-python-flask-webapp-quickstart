@@ -1,0 +1,12 @@
+framework:
+  - terraform
+skip-check:
+  - CKV_AZURE_222 # Agreed: the Flask greeting form uses the public App Service hostname over HTTPS.
+  - CKV_AZURE_13 # Agreed: the public greeting form does not require client certificates.
+  - CKV_AZURE_17 # Agreed: the public greeting form has no user accounts and does not require App Service authentication.
+  - CKV_AZURE_88 # Agreed: built-in Linux Python source hosting does not use a separate Azure Files mount.
+  - CKV_AZURE_212 # Agreed: the P0v3 dev plan starts with one worker, not a zone-redundant deployment.
+  - CKV_AZURE_225 # Agreed: dev is sized for a single P0v3 worker rather than multiple zone-balanced workers.
+  - CKV_AZURE_65 # Detailed IIS error pages are a Windows App Service feature; the confirmed app runs on Linux.
+  - CKV_AZURE_66 # IIS failed-request tracing is a Windows App Service feature; the confirmed app runs on Linux.
+  - CKV_AZURE_63 # Linux App Service sends supported AppServiceHTTPLogs to the private workspace instead of Windows filesystem web-server logging.

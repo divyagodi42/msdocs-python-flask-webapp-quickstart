@@ -1,0 +1,158 @@
+name: Terraform checks
+
+on:
+  pull_request:
+    paths:
+      - 'infrastructure/**'
+      - '.github/workflows/checks.yml'
+      - '.github/policy/**'
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+    working-directory: infrastructure
+
+env:
+  TF_IN_AUTOMATION: 'true'
+
+jobs:
+  checks:
+    name: Format, lint, validate and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: terraform-linters/setup-tflint@90f302c255ef959cbfb4bd10581afecdb7ece3e6 # v4
+        with:
+          tflint_version: v0.66.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12.12'
+      - name: Install Checkov
+        run: |
+          python -m pip install --only-binary :all: 'checkov==3.2.471'
+      - name: Terraform format
+        run: terraform fmt -check -recursive
+      - name: Initialize TFLint plugins
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: tflint --init
+      - name: Run TFLint
+        run: tflint --recursive --config "$PWD/.tflint.hcl"
+      - name: Terraform validate
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate -no-color
+      - name: Checkov
+        id: checkov
+        if: ${{ !cancelled() }}
+        run: checkov --directory . --framework terraform --config-file .checkov.yml --output cli --output sarif --output-file-path console,iac.sarif
+      - name: Publish Checkov SARIF
+        if: ${{ !cancelled() && steps.checkov.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-findings
+          path: infrastructure/iac.sarif
+          if-no-files-found: error
+
+  plan-dev:
+    name: Pull request plan for dev
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    needs: checks
+    environment: dev-plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      ARM_USE_OIDC: 'true'
+      ARM_USE_AZUREAD: 'true'
+      TF_STATE_RESOURCE_GROUP: ${{ vars.TF_STATE_RESOURCE_GROUP }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Plan dev with read-only state access
+        run: |
+          umask 077
+          : "${TF_STATE_RESOURCE_GROUP:?State resource group is required}"
+          if [[ ! ${TF_STATE_STORAGE_ACCOUNT:-} =~ ^[a-z0-9]{3,24}$ ]]; then
+            echo '::error::A valid Terraform state storage account is required.'
+            exit 1
+          fi
+          # Match the container and key used by scripts/terraform-ci.sh init.
+          blob_url="https://${TF_STATE_STORAGE_ACCOUNT}.blob.core.windows.net/msdocs-python-flask-webapp-quickstart-dev-tfstate/msdocs-pytho-dev.tfstate"
+          token=$(az account get-access-token --resource https://storage.azure.com/ --query accessToken --output tsv --only-show-errors)
+          : "${token:?Azure did not return a storage access token}"
+          request_date=$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')
+          result=$(printf 'Authorization: Bearer %s\n' "$token" | curl --silent --show-error --head \
+            --max-time 30 --header @- --header 'x-ms-version: 2023-11-03' \
+            --header "x-ms-date: $request_date" --output /dev/null \
+            --write-out '%{http_code}:%header{x-ms-error-code}' "$blob_url")
+          unset token
+          case "$result" in
+            200:)
+              bash scripts/terraform-ci.sh init
+              ;;
+            404:BlobNotFound)
+              echo 'No remote dev state yet; planning with temporary local state.'
+              state_dir=$(mktemp -d "$RUNNER_TEMP/dev-plan-state.XXXXXX")
+              override=zz_ci_backend_override.tf.json
+              if [[ -e $override || -L $override ]]; then
+                rmdir -- "$state_dir"
+                echo '::error::The temporary backend override path already exists.'
+                exit 1
+              fi
+              trap 'rm -f -- "$override"; rm -rf -- "$state_dir"' EXIT
+              jq -n --arg path "$state_dir/terraform.tfstate" \
+                '{terraform:{backend:{local:{path:$path}}}}' > "$override"
+              terraform init -input=false -reconfigure
+              ;;
+            *)
+              printf '::error::Azure state probe failed (%s); refusing to plan from empty state.\n' "$result"
+              exit 1
+              ;;
+          esac
+          terraform plan -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+      - name: fingerprint
+        run: bash scripts/terraform-ci.sh plan-report tfplan plan-changes.json
+      - name: Publish sanitized plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: plan-changes-dev
+          path: infrastructure/plan-changes.json
+          if-no-files-found: error
+
+  fork-plan-notice:
+    name: Fork plan notice
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Explain the cloud plan boundary
+        working-directory: .
+        run: echo '::notice::Fork PRs receive offline checks only. A maintainer can review the code and open a same-repository PR for the Azure plan.'
