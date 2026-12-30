@@ -91,10 +91,52 @@ jobs:
         with:
           terraform_version: '1.17.3'
           terraform_wrapper: false
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - name: Plan dev with read-only state access
         run: |
           umask 077
-          bash scripts/terraform-ci.sh init
+          : "${TF_STATE_RESOURCE_GROUP:?State resource group is required}"
+          if [[ ! ${TF_STATE_STORAGE_ACCOUNT:-} =~ ^[a-z0-9]{3,24}$ ]]; then
+            echo '::error::A valid Terraform state storage account is required.'
+            exit 1
+          fi
+          # Match the container and key used by scripts/terraform-ci.sh init.
+          blob_url="https://${TF_STATE_STORAGE_ACCOUNT}.blob.core.windows.net/msdocs-python-flask-webapp-quickstart-dev-tfstate/msdocs-pytho-dev.tfstate"
+          token=$(az account get-access-token --resource https://storage.azure.com/ --query accessToken --output tsv --only-show-errors)
+          : "${token:?Azure did not return a storage access token}"
+          request_date=$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')
+          result=$(printf 'Authorization: Bearer %s\n' "$token" | curl --silent --show-error --head \
+            --max-time 30 --header @- --header 'x-ms-version: 2023-11-03' \
+            --header "x-ms-date: $request_date" --output /dev/null \
+            --write-out '%{http_code}:%header{x-ms-error-code}' "$blob_url")
+          unset token
+          case "$result" in
+            200:)
+              bash scripts/terraform-ci.sh init
+              ;;
+            404:BlobNotFound)
+              echo 'No remote dev state yet; planning with temporary local state.'
+              state_dir=$(mktemp -d "$RUNNER_TEMP/dev-plan-state.XXXXXX")
+              override=zz_ci_backend_override.tf.json
+              if [[ -e $override || -L $override ]]; then
+                rmdir -- "$state_dir"
+                echo '::error::The temporary backend override path already exists.'
+                exit 1
+              fi
+              trap 'rm -f -- "$override"; rm -rf -- "$state_dir"' EXIT
+              jq -n --arg path "$state_dir/terraform.tfstate" \
+                '{terraform:{backend:{local:{path:$path}}}}' > "$override"
+              terraform init -input=false -reconfigure
+              ;;
+            *)
+              printf '::error::Azure state probe failed (%s); refusing to plan from empty state.\n' "$result"
+              exit 1
+              ;;
+          esac
           terraform plan -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
       - name: fingerprint
         run: bash scripts/terraform-ci.sh plan-report tfplan plan-changes.json
