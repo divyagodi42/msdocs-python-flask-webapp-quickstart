@@ -1,0 +1,272 @@
+trigger: none
+pr: none
+schedules:
+- cron: '23 * * * *'
+  displayName: Hourly dev drift report
+  branches:
+    include: [main]
+  always: true
+
+parameters:
+- name: environment
+  displayName: Environment to check
+  type: string
+  default: dev
+  values: [dev]
+- name: request
+  displayName: Optional run name
+  type: string
+  default: ''
+- name: discard
+  displayName: Optional full Azure ID of one unmanaged resource to delete
+  type: string
+  default: ''
+- name: events
+  displayName: Enable live Resource Group events
+  type: boolean
+  default: false
+
+name: ${{ coalesce(parameters.request, 'Check drift in dev') }}
+pool:
+  vmImage: ubuntu-24.04
+variables:
+  TF_IN_AUTOMATION: 'true'
+  DEV_RESOURCE_GROUP: rg-msdocs-pytho-dev-insc-001
+
+stages:
+- stage: operate_dev
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables['Build.Reason'], 'Manual'), ${{ eq(parameters.environment, 'dev') }}, ${{ or(ne(parameters.discard, ''), parameters.events) }})
+  lockBehavior: sequential
+  jobs:
+  - deployment: operate_dev
+    displayName: Perform the explicitly requested dev drift operation
+    environment: dev
+    timeoutInMinutes: 30
+    variables:
+    - group: terraform-dev-state
+    - group: terraform-dev-write-settings
+    - ${{ if parameters.events }}:
+      - group: terraform-dev-drift-events
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - bash: bash scripts/terraform-ci.sh freeze
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: freeze
+            env:
+              FREEZE_ENVIRONMENT: dev
+          - ${{ if ne(parameters.discard, '') }}:
+            - task: TerraformInstaller@1
+              inputs:
+                terraformVersion: '1.17.3'
+            - task: AzureCLI@2
+              displayName: discard-scope-and-ownership
+              inputs:
+                azureSubscription: terraform-dev-drift-writer
+                addSpnToEnvironment: true
+                scriptType: bash
+                scriptLocation: inlineScript
+                workingDirectory: $(Build.SourcesDirectory)/infrastructure
+                inlineScript: |
+                  set -eo pipefail
+                  umask 077
+                  export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                  export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                  ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                  export ARM_SUBSCRIPTION_ID
+                  export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                  target=${DISCARD_ID,,}
+                  group="/subscriptions/${ARM_SUBSCRIPTION_ID,,}/resourcegroups/${DEV_RESOURCE_GROUP,,}"
+                  backend="/subscriptions/${ARM_SUBSCRIPTION_ID,,}/resourcegroups/${TF_STATE_RESOURCE_GROUP,,}/providers/microsoft.storage/storageaccounts/${TF_STATE_STORAGE_ACCOUNT,,}"
+                  if [[ "$target" != "$group"/providers/* || ! "$target" =~ ^(/[a-z0-9_.()-]+)+$ || "$target" == "$backend" || "$target" == "$backend/"* ]]; then
+                    echo '##vso[task.logissue type=error]Discard requires a full resource ID in the managed dev group; the state account is protected.'
+                    exit 1
+                  fi
+                  if ! bash scripts/terraform-ci.sh init; then
+                    echo '##vso[task.logissue type=error]Could not initialize Terraform to verify discard ownership.'
+                    exit 1
+                  fi
+                  if ! terraform show -json | jq -e --arg id "$target" '
+                    (.values.root_module | type == "object") and
+                    ([.values.root_module | recurse(.child_modules[]?) | .resources[]? | select(.mode == "managed")
+                      | (.values.id | if type == "string" then ascii_downcase else "" end)
+                      | select(. == $id or startswith($id + "/"))] | length == 0)
+                  ' >/dev/null; then
+                    echo '##vso[task.logissue type=error]Discard refused: Terraform manages the resource or a descendant, or ownership could not be verified.'
+                    exit 1
+                  fi
+              env:
+                DISCARD_ID: ${{ parameters.discard }}
+                TF_CLI_ARGS_init: '-input=false'
+            - task: AzureCLI@2
+              displayName: Discard the verified unmanaged resource
+              inputs:
+                azureSubscription: terraform-dev-drift-writer
+                scriptType: bash
+                scriptLocation: inlineScript
+                workingDirectory: $(Build.SourcesDirectory)/infrastructure
+                inlineScript: az resource delete --ids "$DISCARD_ID" --only-show-errors --output none
+              env:
+                DISCARD_ID: ${{ parameters.discard }}
+          - ${{ if parameters.events }}:
+            - bash: |
+                if [[ ! "$DRIFT_EVENTS_URL" =~ ^https://[^[:space:]/]+(/[^[:space:]]*)?$ || -z "$DRIFT_EVENTS_KEY" || "$DRIFT_EVENTS_KEY" == '$'\(DRIFT_EVENTS_KEY\) ]]; then
+                  echo '##vso[task.logissue type=error]Set an HTTPS drift webhook URL and a nonempty drift webhook key before enabling events.'
+                  exit 1
+                fi
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              displayName: event-webhook-settings
+              env:
+                DRIFT_EVENTS_URL: $(DRIFT_EVENTS_URL)
+                DRIFT_EVENTS_KEY: $(DRIFT_EVENTS_KEY)
+            - task: AzureCLI@2
+              displayName: Enable live dev drift events
+              inputs:
+                azureSubscription: terraform-dev-drift-writer
+                addSpnToEnvironment: true
+                scriptType: bash
+                scriptLocation: inlineScript
+                workingDirectory: $(Build.SourcesDirectory)/infrastructure
+                inlineScript: |
+                  set -e
+                  umask 077
+                  errors=$(mktemp)
+                  trap 'rm -f "$errors"' EXIT
+                  subscription=$(az account show --query id -o tsv)
+                  group="/subscriptions/$subscription/resourceGroups/$DEV_RESOURCE_GROUP"
+                  if ! az eventgrid event-subscription create \
+                    --name drift-msdocs-pytho-dev-insc-001 --source-resource-id "$group" \
+                    --endpoint "$DRIFT_EVENTS_URL" --endpoint-type webhook \
+                    --included-event-types Microsoft.Resources.ResourceWriteSuccess Microsoft.Resources.ResourceDeleteSuccess Microsoft.Resources.ResourceActionSuccess \
+                    --delivery-attribute-mapping x-drift-key static "$DRIFT_EVENTS_KEY" true \
+                    --delivery-attribute-mapping x-drift-pipeline static "$servicePrincipalId" false \
+                    --only-show-errors --output none 2>"$errors"; then
+                    if grep -qiE 'AuthorizationFailed|Forbidden|does not have authorization|permission denied' "$errors"; then
+                      echo '##vso[task.logissue type=error]The dev identity needs Microsoft.EventGrid/eventSubscriptions/write on the dev resource group to configure drift events.'
+                    else
+                      echo '##vso[task.logissue type=error]Azure could not configure the Event Grid webhook; verify the endpoint validation and Event Grid availability.'
+                    fi
+                    exit 1
+                  fi
+              env:
+                DRIFT_EVENTS_URL: $(DRIFT_EVENTS_URL)
+                DRIFT_EVENTS_KEY: $(DRIFT_EVENTS_KEY)
+
+- stage: drift_dev
+  dependsOn: operate_dev
+  condition: and(not(canceled()), eq(variables['Build.SourceBranch'], 'refs/heads/main'), or(eq(variables['Build.Reason'], 'Schedule'), ${{ eq(parameters.environment, 'dev') }}), in(dependencies.operate_dev.result, 'Succeeded', 'Skipped'))
+  jobs:
+  - deployment: drift_dev
+    displayName: Report dev drift without changing state
+    environment: dev-plan
+    timeoutInMinutes: 20
+    variables:
+    - group: terraform-dev-state
+    - group: terraform-dev-drift-metadata
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: '1.17.3'
+          - task: AzureCLI@2
+            displayName: Refresh-only Terraform plan
+            inputs:
+              azureSubscription: terraform-dev-main-reader
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                umask 077
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                bash scripts/terraform-ci.sh init
+                terraform plan -refresh-only -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+            env:
+              TF_CLI_ARGS_init: '-input=false'
+          - bash: |
+              set -e
+              export GITHUB_STEP_SUMMARY="$AGENT_TEMPDIRECTORY/drift-plan.md"
+              export GITHUB_OUTPUT="$AGENT_TEMPDIRECTORY/drift-plan.outputs"
+              bash scripts/terraform-ci.sh plan-report tfplan plan-changes.json
+              if [[ -s $GITHUB_STEP_SUMMARY ]]; then
+                echo "##vso[task.uploadsummary]$GITHUB_STEP_SUMMARY"
+              fi
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: fingerprint
+          - publish: $(Build.SourcesDirectory)/infrastructure/plan-changes.json
+            artifact: plan-changes-dev
+            displayName: Publish sanitized plan
+          - task: AzureCLI@2
+            displayName: Collect the managed group's Azure inventory
+            inputs:
+              azureSubscription: terraform-dev-main-reader
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -eo pipefail
+                az resource list --resource-group "$DEV_RESOURCE_GROUP" --only-show-errors --output json |
+                  jq '[.[] | {id, name, type, location, resourceGroup, createdBy: .systemData.createdBy, lastModifiedBy: .systemData.lastModifiedBy}]' > inventory.json
+          - bash: |
+              set -eo pipefail
+              bash scripts/terraform-ci.sh drift-report tfplan inventory.json drift.json
+              printf '[]\n' > pipeline.json
+              api="${SYSTEM_COLLECTIONURI}${SYSTEM_TEAMPROJECTID}/_apis/build"
+              ado_get() {
+                local url=$1
+                shift
+                printf 'Authorization: Bearer %s\n' "$ADO_JOB_AUTH" | curl -fsS --header @- "$url" "$@"
+              }
+              unavailable() {
+                echo '##vso[task.logissue type=warning]Deployment identity metadata is unavailable; drift is reported without attribution.'
+              }
+              if [[ ${DEPLOY_PIPELINE_ID:-} =~ ^[0-9]+$ ]] && run_id=$(ado_get "$api/builds" --get \
+                --data-urlencode "definitions=$DEPLOY_PIPELINE_ID" --data-urlencode 'branchName=refs/heads/main' \
+                --data-urlencode 'statusFilter=completed' --data-urlencode 'resultFilter=succeeded' \
+                --data-urlencode 'queryOrder=finishTimeDescending' --data-urlencode '$top=1' \
+                --data-urlencode 'api-version=7.1' | jq -r '.value[0].id // empty'); then
+                if [[ $run_id =~ ^[0-9]+$ ]]; then
+                  identity_dir=$(mktemp -d)
+                  trap 'rm -rf "$identity_dir"' EXIT
+                  # Supplying the ZIP Accept header requests the artifact content.
+                  if ado_get "$api/builds/$run_id/artifacts" -L --proto '=https' --proto-redir '=https' --get \
+                    --header 'Accept: application/zip' --data-urlencode 'artifactName=deployment-identity-dev' \
+                    --data-urlencode 'api-version=7.1' --output "$identity_dir/artifact.zip" &&
+                    { unzip -p "$identity_dir/artifact.zip" deployment-identity-dev/pipeline.json > "$identity_dir/pipeline.json" 2>/dev/null ||
+                      unzip -p "$identity_dir/artifact.zip" pipeline.json > "$identity_dir/pipeline.json" 2>/dev/null; } &&
+                    jq -e 'type == "array" and all(.[]; type == "string" and test("^[0-9a-fA-F-]{36}$"))' "$identity_dir/pipeline.json" >/dev/null; then
+                    cp "$identity_dir/pipeline.json" pipeline.json
+                  else
+                    unavailable
+                  fi
+                fi
+              else
+                unavailable
+              fi
+              jq --slurpfile pipeline pipeline.json '.pipeline = $pipeline[0]' drift.json > drift-rendered.json
+              mv drift-rendered.json drift.json
+              count=$(jq -er '.state.resource_drift | arrays | length' drift.json)
+              if (( count > 0 )); then
+                printf '##vso[task.logissue type=warning]%s changes outside Terraform in dev\n' "$count"
+              fi
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: Render the sanitized drift report
+            env:
+              ADO_JOB_AUTH: $(System.AccessToken)
+          - publish: $(Build.SourcesDirectory)/infrastructure/drift.json
+            artifact: drift-dev
+            displayName: Publish drift report
