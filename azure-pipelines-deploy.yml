@@ -1,0 +1,414 @@
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include:
+    - infrastructure/**
+    - .github/workflows/deploy.yml
+pr: none
+
+parameters:
+- name: request
+  displayName: Optional run name
+  type: string
+  default: ''
+- name: confirm_data_loss
+  displayName: Enter dev to authorize the data loss identified in the plan
+  type: string
+  default: ''
+
+name: ${{ coalesce(parameters.request, 'Deploy dev') }}
+pool:
+  vmImage: ubuntu-24.04
+variables:
+  TF_IN_AUTOMATION: 'true'
+  SAVED_PLAN_FINGERPRINT: |
+    set -o pipefail
+    empty_sha=e3b0c44298fc1c149afbf4c8996fb924${EMPTY_SHA_SUFFIX:-27ae41e4649b934ca495991b7852b855}
+    if ! digest=$(terraform show -json tfplan | jq -cesS '
+      def valid_change:
+        (.address | type == "string") and (.mode == "managed" or .mode == "data")
+        and (.change.actions | type == "array" and length > 0 and all(.[]; type == "string"));
+      def identity_source:
+        .mode == "data" and (.type | IN("azurerm_client_config", "aws_caller_identity",
+          "aws_iam_session_context", "google_client_openid_userinfo"));
+      def modules: ., (.child_modules[]? | modules);
+      def literal_regex:
+        explode | map(. as $c | if ([92,46,94,36,124,63,42,43,40,41,91,93,123,125] | index($c)) != null
+          then [92,$c] else [$c] end) | flatten | implode;
+      def scrub($pattern):
+        if $pattern == "" then .
+        elif type == "string" then gsub($pattern; "<pipeline-identity>")
+        elif type == "array" then map(scrub($pattern))
+        elif type == "object" then
+          length as $count | with_entries(.key |= scrub($pattern) | .value |= scrub($pattern))
+          | if length == $count then . else error("Identity normalization produced duplicate keys") end
+        else . end;
+      if length == 1 and (.[0] | type == "object") and
+        (.[0] | if has("resource_changes") then
+          (.resource_changes | type == "array" and all(.[]; valid_change))
+        else has("format_version") and (has("planned_values") or has("configuration")) end)
+      then .[0] else error("Invalid saved Terraform plan JSON") end
+      | ([.prior_state.values.root_module | modules | .resources[]? | select(identity_source)
+           | .values | .. | strings | select(length > 0)] | unique
+           | sort_by([-length, .]) | map(literal_regex) | join("|")) as $pattern
+      | [.resource_changes[]? | select(.mode == "managed" and .change.actions != ["no-op"])
+           | {address, actions: .change.actions, after: .change.after,
+              after_unknown: .change.after_unknown, replace_paths: .change.replace_paths}
+           | .after |= scrub($pattern) | .after_unknown |= scrub($pattern)
+           | .replace_paths |= scrub($pattern) | .address |= scrub($pattern)]
+      | sort_by([.address, .actions, .after, .after_unknown, .replace_paths])
+    ' | sha256sum); then
+      echo '##vso[task.logissue type=error]Cannot fingerprint the saved Terraform plan.' >&2
+      exit 1
+    fi
+    sha=${digest%% *}
+    if [[ ! $sha =~ ^[0-9a-f]{64}$ || $sha == "$empty_sha" ]]; then
+      echo '##vso[task.logissue type=error]Cannot fingerprint the saved Terraform plan.' >&2
+      exit 1
+    fi
+    printf '%s\n' "$sha"
+
+stages:
+- stage: checks
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: checks
+    displayName: Check deployable Terraform
+    timeoutInMinutes: 20
+    steps:
+    - checkout: self
+      persistCredentials: false
+    - task: TerraformInstaller@1
+      inputs:
+        terraformVersion: '1.17.3'
+    - bash: |
+        set -euo pipefail
+        dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/tflint.XXXXXX")
+        cd "$dir"
+        curl -fsSL --proto '=https' --proto-redir '=https' -o tflint_linux_amd64.zip https://github.com/terraform-linters/tflint/releases/download/v0.66.0/tflint_linux_amd64.zip
+        printf '%s%s  %s\n' 22be11cadc25cd02401e94c0ccc91aa634 67debb8485c2a755d98f4c0a9d1e2e tflint_linux_amd64.zip | sha256sum -c --strict
+        unzip -q tflint_linux_amd64.zip tflint
+        echo "##vso[task.prependpath]$dir"
+      displayName: Install TFLint 0.66.0
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12.12'
+        architecture: x64
+    - bash: |
+        python -m pip install --only-binary :all: 'checkov==3.2.471'
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Install Checkov
+    - bash: terraform fmt -check -recursive
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Terraform format
+    - bash: tflint --init
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Initialize TFLint plugins
+    - bash: tflint --recursive --config "$PWD/.tflint.hcl"
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Run TFLint
+    - bash: |
+        set -e
+        terraform init -backend=false -input=false
+        terraform validate -no-color
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Terraform validate
+    - bash: |
+        echo '##vso[task.setvariable variable=checkovRan]true'
+        checkov --directory . --framework terraform --config-file .checkov.yml --output cli --output sarif --output-file-path console,iac.sarif
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Checkov
+    - publish: $(Build.SourcesDirectory)/infrastructure/iac.sarif
+      artifact: security-findings
+      condition: and(not(canceled()), eq(variables['checkovRan'], 'true'))
+      displayName: Publish Checkov SARIF
+
+- stage: plan_dev
+  dependsOn: checks
+  jobs:
+  - deployment: plan_dev
+    displayName: Preview dev
+    environment: dev-plan
+    timeoutInMinutes: 20
+    variables:
+    - group: terraform-dev-state
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: '1.17.3'
+          - task: AzureCLI@2
+            displayName: Plan dev with read-only state access
+            inputs:
+              azureSubscription: terraform-dev-main-reader
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                umask 077
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                bash scripts/terraform-ci.sh init
+                terraform plan -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+            env:
+              TF_CLI_ARGS_init: '-input=false'
+          - bash: |
+              set -e
+              sha=$(bash -c "${SAVED_PLAN_FINGERPRINT:?Missing fingerprint commands}")
+              printf '##vso[task.setvariable variable=sha256;isOutput=true]%s\n' "$sha"
+              printf '%s\n' "$sha"
+            name: fingerprint
+            displayName: fingerprint
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+          - bash: |
+              set -e
+              export GITHUB_STEP_SUMMARY="$AGENT_TEMPDIRECTORY/deploy-plan.md"
+              bash scripts/terraform-ci.sh plan-changes tfplan plan-changes.json "$PLAN_SHA256"
+              if [[ -s $GITHUB_STEP_SUMMARY ]]; then
+                echo "##vso[task.uploadsummary]$GITHUB_STEP_SUMMARY"
+              fi
+            displayName: Render sanitized plan
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            env:
+              PLAN_SHA256: $(fingerprint.sha256)
+          - publish: $(Build.SourcesDirectory)/infrastructure/plan-changes.json
+            artifact: plan-changes-dev
+            displayName: Publish sanitized plan
+
+- stage: apply_dev
+  dependsOn: [checks, plan_dev]
+  lockBehavior: sequential
+  jobs:
+  - deployment: apply_dev
+    displayName: Apply the checked dev plan
+    environment: dev
+    timeoutInMinutes: 45
+    variables:
+    - group: terraform-dev-state
+    - group: terraform-dev-write-settings
+    - name: approvedPlanSha256
+      value: $[ stageDependencies.plan_dev.plan_dev.outputs['plan_dev.fingerprint.sha256'] ]
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - bash: |
+              set -e
+              config=${DEPLOY_FREEZE:-}
+              environment=${FREEZE_ENVIRONMENT:-dev}
+              [[ -n $config ]] || exit 0
+              number='(0|[1-9][0-9]{0,11})'
+              targets_re='(\*|[[:alnum:]_-]+(\|[[:alnum:]_-]+)*)'
+              until_re="^until,${number}$"
+              freeze_re="^freeze,${targets_re},${number},${number},([^,]+)$"
+              open_re="^open,${targets_re},${number},([^,]+)$"
+              expires='' blocked='' exception=''
+              if [[ $config == *$'\n'* || $config == *$'\r'* || $config == ';'* || $config == *';' || $config == *';;'* ]] || ! now=$(date -u +%s); then
+                echo '##vso[task.logissue type=error]Cannot read the deployment freeze list or current time.'
+                exit 1
+              fi
+              IFS=';' read -r -a records <<< "$config"
+              for record in "${records[@]}"; do
+                if [[ $record =~ $until_re && -z $expires ]]; then
+                  expires=${BASH_REMATCH[1]}
+                elif [[ $record =~ $freeze_re ]]; then
+                  IFS=',' read -r kind targets start end reason <<< "$record"
+                  if (( start >= end )); then
+                    echo '##vso[task.logissue type=error]The deployment freeze has an invalid time window.'
+                    exit 1
+                  fi
+                  if [[ $targets == '*' || "|$targets|" == *"|$environment|"* ]] && (( start <= now && now < end )); then
+                    blocked=$reason
+                  fi
+                elif [[ $record =~ $open_re ]]; then
+                  IFS=',' read -r kind targets end who <<< "$record"
+                  if [[ $targets == '*' || "|$targets|" == *"|$environment|"* ]] && (( now < end )); then
+                    exception=$who
+                  fi
+                else
+                  echo '##vso[task.logissue type=error]Unreadable deployment freeze list.'
+                  exit 1
+                fi
+              done
+              if [[ -n $expires ]] && (( now > expires )); then
+                echo 'Deployment freeze list is out of date; proceeding.'
+              elif [[ -n $exception ]]; then
+                printf 'Deployment freeze exception for %s granted by %s.\n' "$environment" "$exception"
+              elif [[ -n $blocked ]]; then
+                printf '##vso[task.logissue type=error]Deployments to %s are frozen: %s\n' "$environment" "$blocked"
+                exit 1
+              fi
+            displayName: freeze
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            env:
+              FREEZE_ENVIRONMENT: dev
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: '1.17.3'
+          - task: AzureCLI@2
+            displayName: Replan with the dev identity
+            inputs:
+              azureSubscription: terraform-dev-deploy-writer
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                umask 077
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                bash scripts/terraform-ci.sh init
+                terraform plan -no-color -input=false -lock-timeout=5m -var-file=environments/dev.tfvars -out=tfplan
+            env:
+              TF_CLI_ARGS_init: '-input=false'
+          - bash: |
+              set -e
+              approved=${APPROVED_PLAN_SHA256:-}
+              empty_sha='e3b0c44298fc1c149afbf4c8996fb924'"27ae41e4649b934ca495991b7852b855"
+              if [[ ! $approved =~ ^[0-9a-f]{64}$ || $approved == "$empty_sha" ]]; then
+                echo '##vso[task.logissue type=error]The approved Terraform plan fingerprint is missing or invalid.'
+                exit 1
+              fi
+              actual=$(bash -c "${SAVED_PLAN_FINGERPRINT:?Missing fingerprint commands}")
+              if [[ $actual != "$approved" ]]; then
+                echo '##vso[task.logissue type=error]The saved Terraform plan differs from the approved plan.'
+                exit 1
+              fi
+            displayName: approved-plan
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            env:
+              APPROVED_PLAN_SHA256: $(approvedPlanSha256)
+          - bash: |
+              set -e
+              [[ -f "$BUILD_SOURCESDIRECTORY/.github/policy/plan.list" ]] || exit 0
+              version=0.62.0
+              asset="conftest_${version}_Linux_x86_64.tar.gz"
+              base="https://github.com/open-policy-agent/conftest/releases/download/v${version}"
+              tool_dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/conftest.XXXXXX")
+              cd "$tool_dir"
+              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output "$asset" "$base/$asset"
+              curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output checksums.txt "$base/conftest_${version}_checksums.txt"
+              awk -v asset="$asset" '$2 == asset || $2 == "*" asset' checksums.txt > checksum
+              if [[ $(wc -l < checksum) -ne 1 ]] || ! sha256sum --check --status --strict checksum; then
+                echo '##vso[task.logissue type=error]Conftest archive checksum is missing or does not match.'
+                exit 1
+              fi
+              tar -xzf "$asset" -- conftest
+              echo "##vso[task.prependpath]$tool_dir"
+            displayName: Install checksum-verified Conftest
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+          - bash: |
+              set -eo pipefail
+              repo=$BUILD_SOURCESDIRECTORY
+              list="$repo/.github/policy/plan.list"
+              if [[ ! -e $list && ! -L $list ]]; then
+                echo 'No saved-plan policies are configured.'
+                exit 0
+              fi
+              if [[ ! -f $list || ! -r $list ]]; then
+                echo '##vso[task.logissue type=error]The saved-plan policy list is not readable.'
+                exit 1
+              fi
+              args=()
+              while IFS= read -r entry || [[ -n $entry ]]; do
+                entry=${entry%$'\r'}
+                [[ $entry =~ ^[[:space:]]*($|\#) ]] && continue
+                path="$repo/$entry"
+                [[ -f $path ]] || path="$(dirname "$list")/$entry"
+                if [[ $entry == /* ]] || ! path=$(realpath -e -- "$path") || [[ $path != "$repo/"* || ! -f $path || ! -r $path ]]; then
+                  printf '##vso[task.logissue type=error]Cannot read repository policy: %s\n' "$entry"
+                  exit 1
+                fi
+                args+=(--policy "$path")
+              done < "$list"
+              if ((${#args[@]} == 0)); then
+                echo '##vso[task.logissue type=error]The policy list exists but names no policies.'
+                exit 1
+              fi
+              umask 077
+              if ! plan_dir=$(mktemp -d); then
+                echo '##vso[task.logissue type=error]Cannot create a temporary directory for policy evaluation.'
+                exit 1
+              fi
+              trap 'rm -rf -- "$plan_dir"' EXIT
+              if ! terraform show -json tfplan | jq -es 'if length == 1 and (.[0] | type == "object") then .[0] else error("Invalid saved plan") end' > "$plan_dir/plan.json"; then
+                echo '##vso[task.logissue type=error]Cannot read the saved Terraform plan for policy evaluation.'
+                exit 1
+              fi
+              if ! conftest test --all-namespaces "${args[@]}" "$plan_dir/plan.json"; then
+                echo '##vso[task.logissue type=error]Saved-plan policy evaluation failed or could not run.'
+                exit 1
+              fi
+            displayName: policies
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+          - bash: |
+              set -eo pipefail
+              environment=${FREEZE_ENVIRONMENT:-dev}
+              if ! deletions=$(terraform show -json tfplan | jq -er -s '
+                if length != 1 or (.[0] | type != "object") then error("Invalid saved plan") else .[0] end
+                | [.resource_changes[]? | select(.mode == "managed" and (.change.actions | index("delete")))
+                   | select(.type | IN(
+                       "azurerm_postgresql_flexible_server", "azurerm_postgresql_flexible_server_database",
+                       "azurerm_mysql_flexible_server", "azurerm_mysql_flexible_database", "azurerm_mssql_server",
+                       "azurerm_mssql_database", "azurerm_cosmosdb_account", "azurerm_cosmosdb_mongo_database",
+                       "azurerm_redis_cache", "azurerm_storage_account", "azurerm_storage_container", "azurerm_key_vault",
+                       "azurerm_key_vault_secret", "azurerm_servicebus_namespace", "azurerm_servicebus_queue",
+                       "azurerm_eventhub_namespace", "azurerm_eventhub")) | .address] | unique | join("\n")
+              '); then
+                echo '##vso[task.logissue type=error]Cannot inspect the saved Terraform plan for data loss.'
+                exit 1
+              fi
+              if [[ -n $deletions ]]; then
+                printf 'Data stores deleted or replaced by the saved plan:\n%s\n' "$deletions"
+                if [[ ${CONFIRM_DATA_LOSS:-} != "$environment" ]]; then
+                  printf '##vso[task.logissue type=error]Data loss requires confirmation matching %s.\n' "$environment"
+                  exit 1
+                fi
+              fi
+            displayName: data-loss
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            env:
+              FREEZE_ENVIRONMENT: dev
+              CONFIRM_DATA_LOSS: ${{ parameters.confirm_data_loss }}
+          - task: AzureCLI@2
+            displayName: Apply the saved Terraform plan and print outputs
+            inputs:
+              azureSubscription: terraform-dev-deploy-writer
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                terraform apply -no-color -input=false -lock-timeout=5m tfplan
+                printf '##vso[task.setvariable variable=deployedClientId]%s\n' "$ARM_CLIENT_ID"
+          - bash: jq -n --arg id "$ARM_CLIENT_ID" '[$id]' > pipeline.json
+            displayName: Save identity metadata
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            env:
+              ARM_CLIENT_ID: $(deployedClientId)
+          - publish: $(Build.SourcesDirectory)/infrastructure/pipeline.json
+            artifact: deployment-identity-dev
+            displayName: Publish identity metadata

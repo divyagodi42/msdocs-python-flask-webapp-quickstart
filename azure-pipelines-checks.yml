@@ -1,0 +1,170 @@
+trigger: none
+pr:
+  branches:
+    include: [main]
+  paths:
+    include:
+    - infrastructure/**
+    - .github/workflows/checks.yml
+    - .github/policy/**
+
+pool:
+  vmImage: ubuntu-24.04
+variables:
+  TF_IN_AUTOMATION: 'true'
+
+stages:
+- stage: checks
+  jobs:
+  - job: checks
+    displayName: Format, lint, validate and scan
+    timeoutInMinutes: 20
+    steps:
+    - checkout: self
+      persistCredentials: false
+    - task: TerraformInstaller@1
+      inputs:
+        terraformVersion: '1.17.3'
+    - bash: |
+        set -euo pipefail
+        dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/tflint.XXXXXX")
+        cd "$dir"
+        curl -fsSL --proto '=https' --proto-redir '=https' -o tflint_linux_amd64.zip https://github.com/terraform-linters/tflint/releases/download/v0.66.0/tflint_linux_amd64.zip
+        # Public release checksum, not a credential.
+        printf '%s%s  %s\n' 22be11cadc25cd02401e94c0ccc91aa634 67debb8485c2a755d98f4c0a9d1e2e tflint_linux_amd64.zip | sha256sum -c --strict
+        unzip -q tflint_linux_amd64.zip tflint
+        echo "##vso[task.prependpath]$dir"
+      displayName: Install TFLint 0.66.0
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.12.12'
+        architecture: x64
+    - bash: |
+        python -m pip install --only-binary :all: 'checkov==3.2.471'
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Install Checkov
+    - bash: terraform fmt -check -recursive
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Terraform format
+    - bash: tflint --init
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Initialize TFLint plugins
+    - bash: tflint --recursive --config "$PWD/.tflint.hcl"
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Run TFLint
+    - bash: |
+        set -e
+        terraform init -backend=false -input=false
+        terraform validate -no-color
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      displayName: Terraform validate
+    - bash: |
+        echo '##vso[task.setvariable variable=checkovRan]true'
+        checkov --directory . --framework terraform --config-file .checkov.yml --output cli --output sarif --output-file-path console,iac.sarif
+      workingDirectory: $(Build.SourcesDirectory)/infrastructure
+      condition: not(canceled())
+      displayName: Checkov
+    - publish: $(Build.SourcesDirectory)/infrastructure/iac.sarif
+      artifact: security-findings
+      condition: and(not(canceled()), eq(variables['checkovRan'], 'true'))
+      displayName: Publish Checkov SARIF
+
+- stage: plan_dev
+  dependsOn: checks
+  condition: and(succeeded(), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['System.PullRequest.IsFork'], 'False'))
+  jobs:
+  - deployment: plan_dev
+    displayName: Pull request plan for dev
+    environment: dev-plan
+    timeoutInMinutes: 20
+    variables:
+    - group: terraform-dev-state
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: '1.17.3'
+          - task: AzureCLI@2
+            displayName: Plan dev with read-only state access
+            inputs:
+              azureSubscription: terraform-dev-pr-reader
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -euo pipefail
+                umask 077
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                : "${TF_STATE_RESOURCE_GROUP:?State resource group is required}"
+                if [[ ! ${TF_STATE_STORAGE_ACCOUNT:-} =~ ^[a-z0-9]{3,24}$ ]]; then
+                  echo '##vso[task.logissue type=error]A valid Terraform state storage account is required.'
+                  exit 1
+                fi
+                blob_url="https://${TF_STATE_STORAGE_ACCOUNT}.blob.core.windows.net/msdocs-python-flask-webapp-quickstart-dev-tfstate/msdocs-pytho-dev.tfstate"
+                storage_bearer=$(az account get-access-token --resource https://storage.azure.com/ --query accessToken --output tsv --only-show-errors)
+                : "${storage_bearer:?Azure did not return a storage access token}"
+                request_date=$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S GMT')
+                result=$(printf 'Authorization: Bearer %s\n' "$storage_bearer" | curl --silent --show-error --head \
+                  --max-time 30 --header @- --header 'x-ms-version: 2023-11-03' \
+                  --header "x-ms-date: $request_date" --output /dev/null \
+                  --write-out '%{http_code}:%header{x-ms-error-code}' "$blob_url")
+                unset storage_bearer
+                case "$result" in
+                  200:)
+                    bash scripts/terraform-ci.sh init
+                    ;;
+                  404:BlobNotFound)
+                    echo 'No remote dev state yet; planning with temporary local state.'
+                    state_dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/dev-plan-state.XXXXXX")
+                    override=zz_ci_backend_override.tf.json
+                    if [[ -e $override || -L $override ]]; then
+                      rmdir -- "$state_dir"
+                      echo '##vso[task.logissue type=error]The temporary backend override path already exists.'
+                      exit 1
+                    fi
+                    trap 'rm -f -- "$override"; rm -rf -- "$state_dir"' EXIT
+                    jq -n --arg path "$state_dir/terraform.tfstate" '{terraform:{backend:{local:{path:$path}}}}' > "$override"
+                    terraform init -input=false -reconfigure
+                    ;;
+                  *)
+                    printf '##vso[task.logissue type=error]Azure state probe failed (%s); refusing to plan from empty state.\n' "$result"
+                    exit 1
+                    ;;
+                esac
+                terraform plan -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+            env:
+              TF_CLI_ARGS_init: '-input=false'
+          - bash: |
+              set -e
+              export GITHUB_STEP_SUMMARY="$AGENT_TEMPDIRECTORY/dev-plan.md"
+              export GITHUB_OUTPUT="$AGENT_TEMPDIRECTORY/dev-plan.outputs"
+              bash scripts/terraform-ci.sh plan-report tfplan plan-changes.json
+              if [[ -s $GITHUB_STEP_SUMMARY ]]; then
+                echo "##vso[task.uploadsummary]$GITHUB_STEP_SUMMARY"
+              fi
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: fingerprint
+          - publish: $(Build.SourcesDirectory)/infrastructure/plan-changes.json
+            artifact: plan-changes-dev
+            displayName: Publish sanitized plan
+
+- stage: fork_plan_notice
+  dependsOn: []
+  condition: and(not(canceled()), eq(variables['Build.Reason'], 'PullRequest'), eq(variables['System.PullRequest.IsFork'], 'True'))
+  jobs:
+  - job: fork_plan_notice
+    displayName: Fork plan notice
+    steps:
+    - checkout: none
+    - bash: echo 'Fork PRs receive offline checks only. A maintainer can review the code and open a same-repository PR for the Azure plan.'
+      displayName: Explain the cloud plan boundary

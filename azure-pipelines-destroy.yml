@@ -1,0 +1,263 @@
+trigger: none
+pr: none
+
+parameters:
+- name: environment
+  displayName: Environment to preview or remove
+  type: string
+  default: dev
+  values: [dev]
+- name: action
+  displayName: Preview removal or remove the Terraform-managed resources
+  type: string
+  default: preview
+  values: [preview, remove]
+- name: confirm
+  displayName: Enter dev to remove the Terraform-managed resources
+  type: string
+  default: ''
+
+name: ${{ iif(eq(parameters.action, 'preview'), 'Preview removal of dev', 'Remove dev') }}
+pool:
+  vmImage: ubuntu-24.04
+variables:
+  TF_IN_AUTOMATION: 'true'
+
+stages:
+- stage: preview_dev
+  dependsOn: []
+  condition: and(not(canceled()), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ${{ eq(parameters.environment, 'dev') }}, ${{ eq(parameters.action, 'preview') }})
+  jobs:
+  - deployment: preview_dev
+    displayName: Preview removal of dev
+    environment: dev-plan
+    timeoutInMinutes: 20
+    variables:
+    - group: terraform-dev-state
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: '1.17.3'
+          - task: AzureCLI@2
+            displayName: Preview with read-only state access
+            inputs:
+              azureSubscription: terraform-dev-main-reader
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                umask 077
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                bash scripts/terraform-ci.sh init
+                terraform plan -destroy -no-color -input=false -lock=false -var-file=environments/dev.tfvars -out=tfplan
+            env:
+              TF_CLI_ARGS_init: '-input=false'
+          - bash: |
+              set -e
+              export GITHUB_STEP_SUMMARY="$AGENT_TEMPDIRECTORY/removal.md"
+              export GITHUB_OUTPUT="$AGENT_TEMPDIRECTORY/removal.outputs"
+              bash scripts/terraform-ci.sh plan-report tfplan plan-changes.json
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: fingerprint
+          - bash: |
+              set -eo pipefail
+              summary="$AGENT_TEMPDIRECTORY/removal.md"
+              {
+                printf '## Preview removal of dev\n\n'
+                terraform show -json tfplan | jq -r '
+                  [.resource_changes[]? | select(.mode == "managed" and (.change.actions | index("delete"))) | .address]
+                  | if length == 0 then "No Terraform-managed resources would be removed."
+                    else .[] | "- " + (. | @json) end'
+              } >> "$summary"
+              echo "##vso[task.uploadsummary]$summary"
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: Summarize the resources Terraform would remove
+          - publish: $(Build.SourcesDirectory)/infrastructure/plan-changes.json
+            artifact: plan-changes-dev
+            displayName: Publish sanitized removal preview
+
+- stage: remove_dev
+  dependsOn: []
+  condition: and(not(canceled()), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ${{ eq(parameters.environment, 'dev') }}, ${{ eq(parameters.action, 'remove') }})
+  lockBehavior: sequential
+  jobs:
+  - deployment: remove_dev
+    displayName: Remove the Terraform-managed dev resources
+    environment: dev
+    timeoutInMinutes: 45
+    variables:
+    - group: terraform-dev-state
+    - group: terraform-dev-write-settings
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            persistCredentials: false
+          - bash: |
+              set -e
+              config=${DEPLOY_FREEZE:-}
+              environment=${FREEZE_ENVIRONMENT:-dev}
+              [[ -n $config ]] || exit 0
+              number='(0|[1-9][0-9]{0,11})'
+              targets_re='(\*|[[:alnum:]_-]+(\|[[:alnum:]_-]+)*)'
+              until_re="^until,${number}$"
+              freeze_re="^freeze,${targets_re},${number},${number},([^,]+)$"
+              open_re="^open,${targets_re},${number},([^,]+)$"
+              expires='' blocked='' exception=''
+              if [[ $config == *$'\n'* || $config == *$'\r'* || $config == ';'* || $config == *';' || $config == *';;'* ]] || ! now=$(date -u +%s); then
+                echo '##vso[task.logissue type=error]Cannot read the deployment freeze list or current time.'
+                exit 1
+              fi
+              IFS=';' read -r -a records <<< "$config"
+              for record in "${records[@]}"; do
+                if [[ $record =~ $until_re && -z $expires ]]; then
+                  expires=${BASH_REMATCH[1]}
+                elif [[ $record =~ $freeze_re ]]; then
+                  IFS=',' read -r kind targets start end reason <<< "$record"
+                  if (( start >= end )); then
+                    echo '##vso[task.logissue type=error]The deployment freeze has an invalid time window.'
+                    exit 1
+                  fi
+                  if [[ $targets == '*' || "|$targets|" == *"|$environment|"* ]] && (( start <= now && now < end )); then
+                    blocked=$reason
+                  fi
+                elif [[ $record =~ $open_re ]]; then
+                  IFS=',' read -r kind targets end who <<< "$record"
+                  if [[ $targets == '*' || "|$targets|" == *"|$environment|"* ]] && (( now < end )); then
+                    exception=$who
+                  fi
+                else
+                  echo '##vso[task.logissue type=error]Unreadable deployment freeze list.'
+                  exit 1
+                fi
+              done
+              if [[ -n $expires ]] && (( now > expires )); then
+                echo 'Deployment freeze list is out of date; proceeding.'
+              elif [[ -n $exception ]]; then
+                printf 'Deployment freeze exception for %s granted by %s.\n' "$environment" "$exception"
+              elif [[ -n $blocked ]]; then
+                printf '##vso[task.logissue type=error]Removals in %s are frozen: %s\n' "$environment" "$blocked"
+                exit 1
+              fi
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: freeze
+            env:
+              FREEZE_ENVIRONMENT: dev
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: '1.17.3'
+          - bash: terraform fmt -check -recursive
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: Terraform format
+          - bash: |
+              set -euo pipefail
+              dir=$(mktemp -d "$AGENT_TEMPDIRECTORY/tflint.XXXXXX")
+              cd "$dir"
+              curl -fsSL --proto '=https' --proto-redir '=https' -o tflint_linux_amd64.zip https://github.com/terraform-linters/tflint/releases/download/v0.66.0/tflint_linux_amd64.zip
+              # Public release checksum, not a credential.
+              printf '%s%s  %s\n' 22be11cadc25cd02401e94c0ccc91aa634 67debb8485c2a755d98f4c0a9d1e2e tflint_linux_amd64.zip | sha256sum -c --strict
+              unzip -q tflint_linux_amd64.zip tflint
+              cd "$BUILD_SOURCESDIRECTORY/infrastructure"
+              "$dir/tflint" --init
+              "$dir/tflint" --recursive
+            displayName: TFLint 0.66.0
+          - bash: |
+              set -e
+              terraform init -backend=false -input=false
+              terraform validate
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: Terraform validate
+          - bash: |
+              set -e
+              python3 -m venv "$AGENT_TEMPDIRECTORY/removal-checkov"
+              "$AGENT_TEMPDIRECTORY/removal-checkov/bin/python" -m pip install 'checkov==3.3.27'
+              "$AGENT_TEMPDIRECTORY/removal-checkov/bin/checkov" --directory . --framework terraform
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: Checkov 3.3.27
+          - task: AzureCLI@2
+            displayName: Save the dev removal plan
+            inputs:
+              azureSubscription: terraform-dev-removal-writer
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                umask 077
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                export AZURE_CLIENT_ID="$ARM_CLIENT_ID" AZURE_TENANT_ID="$ARM_TENANT_ID" AZURE_SUBSCRIPTION_ID="$ARM_SUBSCRIPTION_ID"
+                bash scripts/terraform-ci.sh init
+                terraform plan -destroy -no-color -input=false -lock-timeout=5m -var-file=environments/dev.tfvars -out=tfplan
+            env:
+              TF_CLI_ARGS_init: '-input=false'
+          - bash: |
+              set -eo pipefail
+              environment=${FREEZE_ENVIRONMENT:-dev}
+              if ! deletions=$(terraform show -json tfplan | jq -er -s '
+                if length != 1 or (.[0] | type != "object") then error("Invalid saved plan") else .[0] end
+                | [.resource_changes[]? | select(.mode == "managed" and (.change.actions | index("delete")))
+                   | select(.type | IN(
+                       "azurerm_postgresql_flexible_server", "azurerm_postgresql_flexible_server_database",
+                       "azurerm_mysql_flexible_server", "azurerm_mysql_flexible_database", "azurerm_mssql_server",
+                       "azurerm_mssql_database", "azurerm_cosmosdb_account", "azurerm_cosmosdb_mongo_database",
+                       "azurerm_redis_cache", "azurerm_storage_account", "azurerm_storage_container", "azurerm_key_vault",
+                       "azurerm_key_vault_secret", "azurerm_servicebus_namespace", "azurerm_servicebus_queue",
+                       "azurerm_eventhub_namespace", "azurerm_eventhub")) | .address] | unique | join("\n")
+              '); then
+                echo '##vso[task.logissue type=error]Cannot inspect the saved Terraform removal plan for data loss.'
+                exit 1
+              fi
+              if [[ -n $deletions ]]; then
+                printf 'Data stores deleted or replaced by the saved plan:\n%s\n' "$deletions"
+                if [[ ${CONFIRM_DATA_LOSS:-} != "$environment" ]]; then
+                  printf '##vso[task.logissue type=error]Data loss requires confirmation matching %s.\n' "$environment"
+                  exit 1
+                fi
+              fi
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: confirm-removal
+            env:
+              FREEZE_ENVIRONMENT: dev
+              CONFIRM_DATA_LOSS: ${{ parameters.confirm }}
+          - bash: |
+              if [[ ${CONFIRM:-} != dev ]]; then
+                echo '##vso[task.logissue type=error]Removal requires typing dev exactly in the confirm input.'
+                exit 1
+              fi
+            workingDirectory: $(Build.SourcesDirectory)/infrastructure
+            displayName: Require explicit teardown authorization
+            env:
+              CONFIRM: ${{ parameters.confirm }}
+          - task: AzureCLI@2
+            displayName: Remove dev with the saved Terraform plan
+            inputs:
+              azureSubscription: terraform-dev-removal-writer
+              addSpnToEnvironment: true
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)/infrastructure
+              inlineScript: |
+                set -e
+                export ARM_USE_OIDC=true ARM_USE_AZUREAD=true
+                export ARM_CLIENT_ID="$servicePrincipalId" ARM_TENANT_ID="$tenantId" ARM_OIDC_TOKEN="$idToken"
+                ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+                export ARM_SUBSCRIPTION_ID
+                terraform apply -no-color -input=false -lock-timeout=5m tfplan
